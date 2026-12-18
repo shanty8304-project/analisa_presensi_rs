@@ -9,12 +9,15 @@ import {
   daftarPeriode,
   muatPeriode,
   muatSemuaOverride,
+  muatSemuaKoreksi,
+  dampakHapusPegawai,
+  hapusPegawaiDariPeriode,
   migrasiLama,
   namaPeriode,
 } from '../core/penyimpanan.js';
 import { prosesBaris, ringkasBaris } from '../core/hitung.js';
-import { wajibLogin } from '../core/supabase.js';
-import { pasangTombolLaporan } from './laporanExcel.js';
+import { bangunPetaShift } from '../core/jadwal.js';
+import { wajibAdmin, keluar } from '../core/supabase.js';
 
 const $ = id => document.getElementById(id);
 
@@ -42,6 +45,10 @@ const KOLOM = [
   { k: 'noRecord', label: 'No Record',      tipe: 'angka', gaya: 'ungu' },
   { k: 'potongan', label: 'Total Potongan', tipe: 'persen', gaya: 'merah' },
   { k: 'konflik',  label: 'Baris Konflik',  tipe: 'angka', gaya: 'oranye' },
+  { k: 'jadwalBerbeda',  label: 'Jadwal Berbeda',  tipe: 'angka', gaya: 'oranye' },
+  { k: 'scanMenyimpang', label: 'Scan Menyimpang', tipe: 'angka', gaya: 'oranye' },
+  { k: 'dikoreksi',      label: 'Dikoreksi',       tipe: 'angka', gaya: 'teal' },
+  { k: 'aksi',           label: 'Aksi',            tipe: 'aksi',  urut: false, cls: 'kol-hapus' },
 ];
 
 const state = {
@@ -51,6 +58,8 @@ const state = {
   pegawai: [],         // ringkasan per pegawai pada bulan itu
   unor: '',
   q: '',
+  perluDicek: false,   // hanya pegawai dengan jadwal berbeda / scan menyimpang
+  modeHapus: false,    // menampilkan tombol Hapus di setiap baris
   urut: { k: 'nama', arah: 1 },
 };
 let tokenMuat = 0;     // mencegah hasil muat lama menimpa yang baru
@@ -76,8 +85,9 @@ const NAMA_BULAN = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Jul
 // ------------------------------------------------------------
 // Hitung ringkasan per pegawai untuk satu bulan
 // ------------------------------------------------------------
-function hitungPegawai(data, overrides) {
+function hitungPegawai(data, overrides, koreksi = {}) {
   const sekarang = new Date();
+  const petaShift = bangunPetaShift(data.rows);
   const peta = new Map();
   for (const row of data.rows) {
     if (!peta.has(row.nip)) {
@@ -87,7 +97,7 @@ function hitungPegawai(data, overrides) {
   }
   return [...peta.values()].map(p => {
     const ov = overrides[p.nip] ?? {};
-    const hasil = p.rows.map(r => prosesBaris(r, ov, sekarang));
+    const hasil = p.rows.map(r => prosesBaris(r, ov, sekarang, { petaShift, koreksi: koreksi[p.nip] ?? {} }));
     return { nip: p.nip, nama: p.nama, unor: p.unor, ...ringkasBaris(hasil) };
   });
 }
@@ -122,6 +132,7 @@ function terlihat() {
   const q = state.q.trim().toLowerCase();
   const daftar = state.pegawai.filter(p =>
     (!state.unor || p.unor === state.unor) &&
+    (!state.perluDicek || p.jadwalBerbeda + p.scanMenyimpang > 0) &&
     (!q || p.nama.toLowerCase().includes(q) || p.nip.includes(q)));
 
   const { k, arah } = state.urut;
@@ -174,6 +185,8 @@ function renderIsi() {
         <td class="nip">${esc(p.nip)}</td>
         <td class="unor">${esc(p.unor)}</td>
         ${KOLOM.filter(c => c.tipe === 'angka' || c.tipe === 'persen').map(c => selAngka(c, p)).join('')}
+        <td class="kol-hapus"><button type="button" class="btn-hapus" data-hapus="${esc(p.nip)}"
+            aria-label="Hapus ${esc(p.nama)} dari ${esc(namaPeriode(state.periode))}">Hapus</button></td>
       </tr>`;
     }).join('');
 
@@ -185,6 +198,7 @@ function renderIsi() {
     $('tfoot').innerHTML = `<tr>
       <td colspan="4" class="jumlah-label">Jumlah ${angka(daftar.length)} pegawai</td>
       ${KOLOM.filter(c => c.tipe === 'angka' || c.tipe === 'persen').map(sel).join('')}
+      <td class="kol-hapus"></td>
     </tr>`;
   }
 
@@ -199,6 +213,7 @@ function perbaruiUrl() {
   const set = (k, v) => { if (v) url.searchParams.set(k, v); else url.searchParams.delete(k); };
   set('periode', state.periode);
   set('unor', state.unor);
+  set('cek', state.perluDicek ? '1' : '');
   set('q', state.q.trim());
   history.replaceState({}, '', url);
 }
@@ -208,7 +223,7 @@ function perbaruiUrl() {
 // ------------------------------------------------------------
 async function pilihPeriode(periode) {
   const token = ++tokenMuat;
-  const [data, overrides] = await Promise.all([muatPeriode(periode), muatSemuaOverride()]);
+  const [data, overrides, koreksi] = await Promise.all([muatPeriode(periode), muatSemuaOverride(), muatSemuaKoreksi()]);
   if (token !== tokenMuat) return;               // sudah ada pilihan yang lebih baru
 
   if (!data) {
@@ -219,14 +234,62 @@ async function pilihPeriode(periode) {
     return;
   }
   $('pesan').hidden = true;
+  $('berhasil').hidden = true;
 
   state.periode = periode;
   state.tanggalTarik = data.tanggalTarik ?? null;
-  state.pegawai = hitungPegawai(data, overrides);
+  state.pegawai = hitungPegawai(data, overrides, koreksi);
   isiTahunBulan();
   isiUnor();
   renderIsi();
   perbaruiUrl();
+}
+
+// ------------------------------------------------------------
+// Hapus pegawai dari bulan yang sedang dibuka
+// (data bulan itu + override + koreksi pegawai itu pada bulan itu)
+// ------------------------------------------------------------
+async function hapusPegawai(nip) {
+  if (!state.modeHapus) return;
+  const periode = state.periode;
+  const d = await dampakHapusPegawai(periode, nip);
+  if (d.hari === 0) return;
+  const bulan = namaPeriode(periode);
+
+  const ya = confirm([
+    `Hapus ${d.nama} dari ${bulan}?`,
+    '',
+    `• ${angka(d.hari)} hari data PRAKTIS dan PRESENSI`,
+    `• ${angka(d.override)} override manual`,
+    `• ${angka(d.koreksi)} koreksi jam`,
+    '',
+    'Data pegawai lain dan bulan lain tidak berubah.',
+    'File Excel Anda tidak terpengaruh; menempel ulang bulan ini mengembalikan pegawai tersebut.',
+  ].join('\n'));
+  if (!ya) return;
+
+  let hasil;
+  try {
+    hasil = await hapusPegawaiDariPeriode(periode, nip);
+  } catch (e) {
+    const el = $('pesan');
+    el.textContent = 'Gagal menghapus: ' + (e.message || 'terjadi kesalahan.');
+    el.hidden = false;
+    return;
+  }
+
+  state.daftar = await daftarPeriode();
+  const catatan = `${d.nama} dihapus dari ${bulan}: ${angka(hasil.hari)} hari data, ` +
+    `${angka(hasil.override)} override, ${angka(hasil.koreksi)} koreksi jam.` +
+    (hasil.periodeHabis ? ` ${bulan} kini kosong dan ikut dihapus.` : '');
+
+  if (state.daftar.length === 0) { tampilKosong(); return; }
+  const tujuan = state.daftar.some(p => p.periode === periode) ? periode : state.daftar[0].periode;
+  state.periode = tujuan;
+  await pilihPeriode(tujuan);
+  const el = $('berhasil');
+  el.textContent = catatan;
+  el.hidden = false;
 }
 
 // ------------------------------------------------------------
@@ -248,9 +311,23 @@ function pasangPeristiwa() {
     renderIsi();
     perbaruiUrl();
   });
+  $('chkCek').addEventListener('change', e => {
+    state.perluDicek = e.target.checked;
+    renderIsi();
+    perbaruiUrl();
+  });
+  $('btnModeHapus').addEventListener('click', e => {
+    state.modeHapus = !state.modeHapus;
+    document.querySelector('table.dash').classList.toggle('mode-hapus', state.modeHapus);
+    e.currentTarget.classList.toggle('on', state.modeHapus);
+    e.currentTarget.setAttribute('aria-pressed', String(state.modeHapus));
+    e.currentTarget.textContent = state.modeHapus ? 'Mode Hapus: ON' : 'Mode Hapus: OFF';
+  });
   $('btnReset').addEventListener('click', () => {
     state.unor = '';
     state.q = '';
+    state.perluDicek = false;
+    $('chkCek').checked = false;
     state.urut = { k: 'nama', arah: 1 };
     $('txtCari').value = '';
     $('selUnor').value = '';
@@ -276,20 +353,11 @@ function pasangPeristiwa() {
 
   // Klik di mana saja pada baris membuka perbandingan (tautan nama tetap bisa dipakai keyboard)
   $('tbody').addEventListener('click', e => {
-    if (e.target.closest('a')) return;
+    const hapus = e.target.closest('[data-hapus]');
+    if (hapus) { hapusPegawai(hapus.dataset.hapus); return; }
+    if (e.target.closest('a, button')) return;
     const tr = e.target.closest('tr[data-href]');
     if (tr) location.href = tr.dataset.href;
-  });
-    pasangTombolLaporan($('btnExcel'), () => ({
-    periode: state.periode,
-    unor: state.unor,
-    pencarian: state.q.trim(),
-    tanggalTarik: state.tanggalTarik,
-    kolom: KOLOM,
-    daftar: terlihat(),
-  }), teks => {
-    $('pesan').textContent = teks;
-    $('pesan').hidden = !teks;
   });
 }
 
@@ -300,11 +368,13 @@ function tampilKosong() {
   $('kosong').hidden = false;
   $('tabelWrap').hidden = true;
   $('info').textContent = '';
-  for (const id of ['selTahun', 'selBulan', 'selUnor', 'txtCari', 'btnReset']) $(id).disabled = true;
+  for (const id of ['selTahun', 'selBulan', 'selUnor', 'txtCari', 'chkCek', 'btnReset', 'btnModeHapus']) $(id).disabled = true;
 }
 
 async function init() {
-  if (!(await wajibLogin())) return;
+  // Penjaga login: harus paling awal. Bila bukan admin, pindah ke login.html.
+  if (!(await wajibAdmin())) return;
+  $('btnKeluar')?.addEventListener('click', keluar);
 
   renderJudul();
   await migrasiLama();
@@ -314,7 +384,9 @@ async function init() {
   const params = new URLSearchParams(location.search);
   state.unor = params.get('unor') ?? '';
   state.q = params.get('q') ?? '';
+  state.perluDicek = params.get('cek') === '1';
   $('txtCari').value = state.q;
+  $('chkCek').checked = state.perluDicek;
 
   const awal = state.daftar.find(p => p.periode === params.get('periode')) ?? state.daftar[0];
   state.periode = awal.periode;
