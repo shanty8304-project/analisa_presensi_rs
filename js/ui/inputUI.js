@@ -1,8 +1,8 @@
 // ============================================================
 // js/ui/inputUI.js   (Modul 6b, diperbarui di Modul 10a)
 // Halaman input data: tempel Excel -> periksa -> simpan per bulan.
-// Penyimpanan lewat js/core/penyimpanan.js (bulan baru ditambah, bulan yang
-// sama ditimpa).
+// Penyimpanan lewat js/core/penyimpanan.js ke Supabase (bulan baru ditambah,
+// bulan yang sama ditimpa).
 // ============================================================
 
 import { prosesTempelan } from '../core/parsePaste.js';
@@ -14,7 +14,7 @@ import {
   migrasiLama,
   namaPeriode,
 } from '../core/penyimpanan.js';
-import { wajibLogin } from '../core/supabase.js';
+import { wajibAdmin } from '../core/supabase.js';
 
 const $ = id => document.getElementById(id);
 
@@ -47,6 +47,12 @@ function waktuPendek(iso) {
   const t = new Date(iso);
   if (isNaN(t)) return '-';
   return t.toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function tampilPesan(teks) {
+  const el = $('pesanSimpan');
+  el.textContent = teks;
+  el.hidden = !teks;
 }
 
 // ------------------------------------------------------------
@@ -210,38 +216,61 @@ async function simpan() {
   const periode = h.data.periode;
 
   const jenisPeringatan = h.masalah.filter(m => m.tingkat === 'peringatan').length;
-  const ada = (await daftarPeriode()).some(m => m.periode === periode);
+  let ada = false;
+  try {
+    ada = (await daftarPeriode()).some(m => m.periode === periode);
+  } catch (e) {
+    console.error(e);
+    tampilPesan('Gagal membaca data tersimpan: ' + (e.message || 'terjadi kesalahan.'));
+    return;
+  }
   const catatan = [];
   if (ada) catatan.push(`Data ${namaPeriode(periode)} yang sudah tersimpan akan ditimpa.`);
   if (jenisPeringatan) catatan.push(`Ada ${angka(jenisPeringatan)} jenis peringatan yang belum Anda periksa.`);
   if (catatan.length && !confirm(catatan.join('\n') + '\n\nTetap simpan?')) return;
 
+  const tombol = $('btnSimpan');
+  const teksAsal = tombol.textContent;
+  tombol.disabled = true;
+  tombol.textContent = 'Menyimpan...';
   try {
     await simpanPeriode(h.data);
   } catch (e) {
     console.error(e);
-    const el = $('pesanSimpan');
-        el.textContent = 'Gagal menyimpan ke Supabase. Periksa koneksi dan login Anda, lalu coba lagi.';
-      'Hapus bulan lama yang tidak diperlukan di daftar Data tersimpan, lalu coba lagi.';
-    el.hidden = false;
+    tombol.disabled = false;
+    tombol.textContent = teksAsal;
+    tampilPesan('Gagal menyimpan ke database: ' + (e.message || 'terjadi kesalahan.') +
+      ' Periksa koneksi internet, lalu coba lagi.');
     return;
   }
   location.href = 'perbandingan.html?periode=' + encodeURIComponent(periode);
 }
 
 async function hapusSatu(periode) {
-  if (!confirm(`Hapus data ${namaPeriode(periode)} dari browser ini?\n` +
-    'Override manual tidak ikut terhapus.')) return;
-  await hapusPeriode(periode);
+  if (!confirm(`Hapus data ${namaPeriode(periode)} dari database?\n` +
+    'Override manual dan koreksi jam tidak ikut terhapus.')) return;
+  try {
+    await hapusPeriode(periode);
+  } catch (e) {
+    console.error(e);
+    tampilPesan('Gagal menghapus: ' + (e.message || 'terjadi kesalahan.'));
+    return;
+  }
   await renderTersimpan();
 }
 
 async function hapusPenuh() {
   const daftar = await daftarPeriode();
   if (!daftar.length) return;
-  if (!confirm(`Hapus semua data (${daftar.length} bulan) dari browser ini?\n` +
-    'Halaman perbandingan akan kembali memakai data DEMO. Override manual tidak ikut terhapus.')) return;
-  await hapusSemua();
+  if (!confirm(`Hapus semua data (${daftar.length} bulan) dari database?\n` +
+    'Halaman perbandingan akan kembali memakai data DEMO. Override manual dan koreksi jam tidak ikut terhapus.')) return;
+  try {
+    await hapusSemua();
+  } catch (e) {
+    console.error(e);
+    tampilPesan('Gagal menghapus: ' + (e.message || 'terjadi kesalahan.'));
+    return;
+  }
   await renderTersimpan();
 }
 
@@ -249,7 +278,8 @@ async function hapusPenuh() {
 // Inisialisasi
 // ------------------------------------------------------------
 async function init() {
- if (!(await wajibLogin())) return;
+  if (!(await wajibAdmin())) return;
+
   $('txtPraktis').addEventListener('input', tempelanBerubah);
   $('txtPresensi').addEventListener('input', tempelanBerubah);
   $('chkNip').addEventListener('change', tempelanBerubah);
@@ -276,6 +306,7 @@ async function init() {
 
 init().catch(e => {
   console.error(e);
+  document.body.hidden = false;                 // agar pesan galat tetap terlihat
   $('tersimpan').className = 'tersimpan rusak';
-  $('tersimpan').textContent = 'Penyimpanan browser tidak bisa dibaca. Buka halaman di jendela biasa (bukan mode privat).';
+  $('tersimpan').textContent = 'Data tersimpan tidak bisa dibaca dari database. Periksa koneksi internet dan Console (F12).';
 });
